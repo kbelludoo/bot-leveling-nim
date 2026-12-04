@@ -1,4 +1,4 @@
-import std/[json, options]
+import std/json
 
 type
   GameCredentials* = object

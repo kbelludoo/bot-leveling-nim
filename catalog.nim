@@ -30,15 +30,20 @@ const CatalogTiers*: seq[HuntTier] = @[
   HuntTier(gateId: "templo-carneton", gateName: "Templo de Carneton", tierMin: 66, tierMax: 70, monsterId: "troll-cavernas", monsterName: "Troll das Cavernas", bossName: "Troll Ancião", difficulty: "normal", areaLevel: 70, requiredLevel: 66)
 ]
 
-proc getBestHuntForLevel*(level: int): HuntTier =
+proc getSafeHuntForLevel*(level: int, tierPenalty: int = 0): HuntTier =
+  ## Selects the highest unlocked hunt tier backed off by tierPenalty steps on death.
   if level <= 0: return CatalogTiers[0]
-  var best = CatalogTiers[0]
-  var found = false
+  var unlocked: seq[HuntTier] = @[]
   for t in CatalogTiers:
-    if level >= t.requiredLevel and (not found or t.areaLevel > best.areaLevel):
-      best = t
-      found = true
-  result = best
+    if level >= t.requiredLevel:
+      unlocked.add(t)
+  if unlocked.len == 0:
+    return CatalogTiers[0]
+  let idx = max(0, unlocked.len - 1 - max(0, tierPenalty))
+  result = unlocked[idx]
+
+proc getBestHuntForLevel*(level: int): HuntTier =
+  getSafeHuntForLevel(level, 0)
 
 proc getHuntName*(gateId: string, tierMin: int): string =
   for t in CatalogTiers:
