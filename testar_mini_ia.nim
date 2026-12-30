@@ -61,3 +61,45 @@ suite "log persistente mini IA bot-leveling-nim":
     writeFile(caminho, "lixo sem pesos\npesos=zz\npesos=\n")
     check novaMiniIaLeveling(caminho).pesos == novaMiniIaLeveling("").pesos
     removeFile(caminho)
+
+suite "loop principal alimenta aprendizado bot-leveling-nim":
+  test "ciclos de manutencao ok/erro socket gravam log e retomam":
+    # Replica o padrao do maintenanceLoop: medidas do ciclo anterior
+    # geram o intervalo; os envios do ciclo julgam bom (sem erro) ou ruim.
+    let caminho = getTempDir() / "mini_ia_loop_teste_bot-leveling-nim.log"
+    removeFile(caminho)
+    var ia = novaMiniIaLeveling(caminho)
+    var medidas = MedidasLeveling()
+    var okRecentes = 0
+    var registros = 0
+    let ciclos = [(0, 120.0), (1, 800.0), (3, 1900.0), (0, 200.0)]
+    for _ in 1 .. 10:
+      for (erros, latencia) in ciclos:
+        let medidasUsadas = medidas
+        let ajuste = ia.intervaloManutencaoMs(medidasUsadas)
+        check ajuste >= AjusteMinimo and ajuste <= AjusteMaximo
+        ia.registrarResultado(medidasUsadas, funcionou = erros == 0)
+        inc registros
+        if erros == 0: inc okRecentes else: okRecentes = 0
+        medidas = MedidasLeveling(errosSocket: erros.float,
+          latenciaMs: latencia, manutencoesOk: okRecentes.float,
+          tempoSemEventoSeg: if erros == 0: 0.0 else: 180.0)
+    check registros == 40
+    let conteudo = readFile(caminho)
+    check conteudo.count("resultado=bom") == 20
+    check conteudo.count("resultado=ruim") == 20
+    var ia2 = novaMiniIaLeveling(caminho)
+    check ia2.pesos == ia.pesos
+    check ia2.intervaloManutencaoMs(medidas) == ia.intervaloManutencaoMs(medidas)
+    echo "  loop: registros=", registros, " bom=20 ruim=20 pesos=", ia.pesos,
+         " ajuste=", ia.intervaloManutencaoMs(medidas)
+    removeFile(caminho)
+
+  test "falha de log nao derruba registrarResultado":
+    var ia = novaMiniIaLeveling(
+      getTempDir() / "mini_ia_pasta_inexistente_xyz" / "mini_ia.log")
+    var m = MedidasLeveling()
+    m.errosSocket = 2.0
+    ia.registrarResultado(m, funcionou = false)  # nao pode levantar
+    let ajuste = ia.intervaloManutencaoMs(m)
+    check ajuste >= AjusteMinimo and ajuste <= AjusteMaximo

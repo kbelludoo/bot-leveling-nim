@@ -1,4 +1,4 @@
-import std/[asyncdispatch, json, os, strformat, strutils, times]
+import std/[asyncdispatch, json, monotimes, os, strformat, strutils, times]
 import types, proto, catalog, socket, stealth, progression
 import mini_ia
 
@@ -311,34 +311,84 @@ proc huntLoop*(self: BotInstance) {.async.} =
       discard await self.socket.sendBinary(buildStartHunt(self.nextReqId(), best.gateId, best.tierMin.uint32, best.difficulty))
 
 proc maintenanceLoop*(self: BotInstance) {.async.} =
+  # Mini IA persistente entre ciclos: retoma pesos do mini_ia.log ao abrir.
+  # As medidas do ciclo anterior geram o intervalo dormido; o resultado
+  # dos envios de manutencao deste ciclo julga esse ajuste (bom/ruim).
+  var ia = novaMiniIaLeveling()
+  var medidas = MedidasLeveling()  # sem dados: base de 45s, como antes
+  var manutencoesOkRecentes = 0
+  var ultimoCicloOk = epochTime()
   while self.running:
-    # Mini IA deste programa ajusta a base da manutencao (sem dados: 45s).
-    await sleepAsync(applyJitter(novaMiniIaLeveling().intervaloManutencaoMs(MedidasLeveling()), 0.20))
-    if not (self.socket.isConnected and self.inGame) or self.isResting: continue
+    let medidasUsadas = medidas
+    await sleepAsync(applyJitter(ia.intervaloManutencaoMs(medidasUsadas), 0.20))
+    if self.isResting: continue  # descanso intencional nao e falha
+    if not (self.socket.isConnected and self.inGame):
+      # Socket fora do jogo apos a espera: sinal real de falha do ciclo.
+      try:
+        ia.registrarResultado(medidasUsadas, funcionou = false)
+      except CatchableError:
+        discard  # aprendizado/log nunca derruba o loop
+      manutencoesOkRecentes = 0
+      medidas = MedidasLeveling(errosSocket: 1.0,
+        latenciaMs: medidasUsadas.latenciaMs, manutencoesOk: 0.0,
+        tempoSemEventoSeg: epochTime() - ultimoCicloOk)
+      continue
     let now = epochTime()
+    var envios = 0
+    var errosEnvio = 0
+    var latenciaEnviosMs = 0.0
+    var enviosMedidos = 0
+    template contaEnvio(fut: untyped, medirLatencia: bool = true) =
+      let inicioEnvio = getMonoTime()
+      let envioOk = await fut
+      inc envios
+      if medirLatencia:
+        latenciaEnviosMs += (getMonoTime() - inicioEnvio).inMilliseconds.float
+        inc enviosMedidos
+      if not envioOk: inc errosEnvio
     if self.config.settings.autoEquip:
-      discard await self.socket.sendBinary(buildEquipBest(self.nextReqId()))
+      contaEnvio(self.socket.sendBinary(buildEquipBest(self.nextReqId())))
       await pacingDelay(300, 600)
     if self.config.settings.autoRepair:
-      discard await self.socket.sendBinary(buildRepairAll(self.nextReqId()))
+      contaEnvio(self.socket.sendBinary(buildRepairAll(self.nextReqId())))
       await pacingDelay(300, 600)
     if self.config.settings.autoMissions:
-      discard await self.socket.sendBinary(buildClaimMissions(self.nextReqId()))
+      contaEnvio(self.socket.sendBinary(buildClaimMissions(self.nextReqId())))
       await pacingDelay(300, 600)
     if self.config.settings.autoShadows and (now - self.lastShadowCheck > 180.0):
       self.lastShadowCheck = now
-      discard await self.sendShadowManagement()
+      contaEnvio(self.sendShadowManagement(), medirLatencia = false)
       await pacingDelay(300, 600)
     if self.status.gold >= self.config.settings.goldReserve:
       if self.config.settings.autoGems and (now - self.lastGemCheck > 300.0):
         self.lastGemCheck = now
-        discard await self.socket.sendBinary(buildCombineGems(self.nextReqId(), 0'u32))
+        contaEnvio(self.socket.sendBinary(buildCombineGems(self.nextReqId(), 0'u32)))
         await pacingDelay(300, 600)
       if self.config.settings.autoEnchant and (now - self.lastEnchantCheck > 300.0):
         self.lastEnchantCheck = now
         for slot in 1'u32 .. 6'u32:
-          discard await self.socket.sendBinary(buildEnchant(self.nextReqId(), slot, true))
+          contaEnvio(self.socket.sendBinary(buildEnchant(self.nextReqId(), slot, true)))
           await pacingDelay(150, 300)
+    if envios == 0:
+      continue  # nada habilitado para enviar: sem sinal, sem aprendizado
+    # Bom = todos os envios do socket ok; ruim = qualquer envio falhou.
+    let funcionou = errosEnvio == 0
+    try:
+      ia.registrarResultado(medidasUsadas, funcionou)
+    except CatchableError:
+      discard  # aprendizado/log nunca derruba o loop
+    if funcionou:
+      inc manutencoesOkRecentes
+      ultimoCicloOk = epochTime()
+    else:
+      manutencoesOkRecentes = 0
+    medidas = MedidasLeveling(
+      errosSocket: errosEnvio.float,
+      latenciaMs: if enviosMedidos > 0:
+                    latenciaEnviosMs / enviosMedidos.float
+                  else: medidasUsadas.latenciaMs,
+      manutencoesOk: manutencoesOkRecentes.float,
+      tempoSemEventoSeg: epochTime() - ultimoCicloOk)
 
 proc run*(self: BotInstance) {.async.} =
   self.running = true
