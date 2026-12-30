@@ -1,5 +1,6 @@
 import std/[asyncdispatch, json, os, strformat, strutils, times]
 import types, proto, catalog, socket, stealth, progression
+import mini_ia
 
 type
   BotInstance* = ref object
@@ -311,7 +312,8 @@ proc huntLoop*(self: BotInstance) {.async.} =
 
 proc maintenanceLoop*(self: BotInstance) {.async.} =
   while self.running:
-    await sleepAsync(applyJitter(45000, 0.20))
+    # Mini IA deste programa ajusta a base da manutencao (sem dados: 45s).
+    await sleepAsync(applyJitter(novaMiniIaLeveling().intervaloManutencaoMs(MedidasLeveling()), 0.20))
     if not (self.socket.isConnected and self.inGame) or self.isResting: continue
     let now = epochTime()
     if self.config.settings.autoEquip:
